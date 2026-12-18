@@ -1,0 +1,8 @@
+{
+  "name": "Anastazja_OS host: Binary_hyperspace",
+  "description": "System ze zintegrowanym SI binarnoelektryczny.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

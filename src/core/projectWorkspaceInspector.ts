@@ -1,0 +1,208 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import type { AiStudioProjectSnapshot } from '../types/mitekBridge.ts';
+
+const MAX_MANIFEST_BYTES = 128 * 1024;
+const MAX_DIR_ENTRIES = 40;
+
+const BLOCKED_ENTRY_NAMES = new Set([
+  'node_modules',
+  '.git',
+  'data',
+  'dist',
+  'encrypted_vault',
+  'tmp',
+]);
+
+function isSafeVisibleEntryName(name: string): boolean {
+  if (!name || name.startsWith('.') || BLOCKED_ENTRY_NAMES.has(name)) {
+    return false;
+  }
+  const lower = name.toLowerCase();
+  if (
+    lower.includes('secret') ||
+    lower.includes('shadow-admin-auth') ||
+    lower.includes('mitek-bridge-state') ||
+    lower.endsWith('.conf') ||
+    lower.startsWith('screenshot') ||
+    lower.endsWith('.pem') ||
+    lower.endsWith('.key') ||
+    lower.endsWith('.p12') ||
+    lower.endsWith('.pfx') ||
+    lower.endsWith('.jwk')
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function resolveConfinedPath(baseDir: string, relativePath: string): string | null {
+  const normalizedBase = path.resolve(baseDir);
+  const candidate = path.resolve(normalizedBase, relativePath);
+  if (candidate !== normalizedBase && !candidate.startsWith(normalizedBase + path.sep)) {
+    return null;
+  }
+  return candidate;
+}
+
+function readConfinedJson(baseDir: string, relativePath: string): Record<string, unknown> | null {
+  const target = resolveConfinedPath(baseDir, relativePath);
+  if (!target) return null;
+  try {
+    const stat = fs.lstatSync(target);
+    if (!stat.isFile() || stat.nlink !== 1 || fs.realpathSync(target) !== target || stat.size <= 0 || stat.size > MAX_MANIFEST_BYTES) {
+      return null;
+    }
+    const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function listConfinedEntries(baseDir: string, relativeDir: string): string[] {
+  const targetDir = relativeDir ? resolveConfinedPath(baseDir, relativeDir) : path.resolve(baseDir);
+  if (!targetDir) return [];
+  try {
+    const stat = fs.lstatSync(targetDir);
+    if (!stat.isDirectory() || fs.realpathSync(targetDir) !== targetDir) return [];
+    const entries = fs.readdirSync(targetDir, { withFileTypes: true });
+    const result: string[] = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !isSafeVisibleEntryName(entry.name)) {
+        continue;
+      }
+      if (entry.isDirectory()) {
+        result.push(`${entry.name}/`);
+      } else if (entry.isFile()) {
+        result.push(entry.name);
+      }
+      if (result.length >= MAX_DIR_ENTRIES) break;
+    }
+    return result.sort((a, b) => a.localeCompare(b));
+  } catch {
+    return [];
+  }
+}
+
+const MAX_PREVIEW_BYTES = 8 * 1024;
+const ALLOWED_PREVIEW_ROOT_FILES = new Set([
+  'metadata.json',
+  'package.json',
+  'index.html',
+  'server.ts',
+  'tsconfig.json',
+  'vite.config.ts',
+]);
+const ALLOWED_PREVIEW_DIRS = ['src/', 'scripts/'];
+
+export function readSafeProjectFilePreview(
+  workspaceRoot: string,
+  rawRelativePath: string,
+): { ok: true; relativePath: string; sizeBytes: number; truncated: boolean; content: string } | { ok: false; error: string } {
+  const normalizedRel = rawRelativePath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+  if (!normalizedRel || normalizedRel.length > 200 || normalizedRel.includes('\0') || normalizedRel.includes('..')) {
+    return { ok: false, error: 'Nieprawidłowa ścieżka pliku w projekcie AI Studio.' };
+  }
+  const segments = normalizedRel.split('/');
+  if (segments.some((seg) => !seg || !isSafeVisibleEntryName(seg))) {
+    return { ok: false, error: 'Dostęp do tej ścieżki jest zablokowany przez politykę bezpieczeństwa projektu.' };
+  }
+  const allowedByPath =
+    ALLOWED_PREVIEW_ROOT_FILES.has(normalizedRel) ||
+    ALLOWED_PREVIEW_DIRS.some((prefix) => normalizedRel.startsWith(prefix));
+  if (!allowedByPath) {
+    return { ok: false, error: 'Odczyt ograniczony jest wyłącznie do plików źródłowych projektu (metadata.json, package.json, server.ts, src/*, scripts/*).' };
+  }
+
+  const baseDir = path.resolve(workspaceRoot);
+  const target = resolveConfinedPath(baseDir, normalizedRel);
+  if (!target) {
+    return { ok: false, error: 'Ścieżka wykracza poza katalog roboczy projektu.' };
+  }
+  try {
+    const stat = fs.lstatSync(target);
+    if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1 || fs.realpathSync(target) !== target) {
+      return { ok: false, error: 'Nie znaleziono zwykłego pliku źródłowego pod wskazaną ścieżką.' };
+    }
+    if (stat.size > MAX_MANIFEST_BYTES) {
+      return { ok: false, error: 'Plik przekracza bezpieczny limit podglądu subagenta.' };
+    }
+    const raw = fs.readFileSync(target, 'utf8');
+    const truncated = Buffer.byteLength(raw, 'utf8') > MAX_PREVIEW_BYTES;
+    const content = truncated ? raw.slice(0, MAX_PREVIEW_BYTES) : raw;
+    return {
+      ok: true,
+      relativePath: normalizedRel,
+      sizeBytes: stat.size,
+      truncated,
+      content,
+    };
+  } catch {
+    return { ok: false, error: `Plik \`${normalizedRel}\` nie istnieje w projekcie AI Studio.` };
+  }
+}
+
+export function collectAiStudioProjectSnapshot(
+  workspaceRoot = process.cwd(),
+  projectName = 'Anastazja_Os',
+  projectHost = 'Binarna Hiperprzestrzeń',
+): AiStudioProjectSnapshot {
+  const baseDir = path.resolve(workspaceRoot);
+  const metaJson = readConfinedJson(baseDir, 'metadata.json');
+  const pkgJson = readConfinedJson(baseDir, 'package.json');
+
+  const metadataName =
+    typeof metaJson?.name === 'string' && metaJson.name.trim()
+      ? metaJson.name.trim().slice(0, 120)
+      : null;
+  const description =
+    typeof metaJson?.description === 'string' && metaJson.description.trim()
+      ? metaJson.description.trim().slice(0, 240)
+      : null;
+  const packageName =
+    typeof pkgJson?.name === 'string' && pkgJson.name.trim()
+      ? pkgJson.name.trim().slice(0, 120)
+      : null;
+
+  const scriptsObj =
+    pkgJson?.scripts && typeof pkgJson.scripts === 'object' && !Array.isArray(pkgJson.scripts)
+      ? (pkgJson.scripts as Record<string, unknown>)
+      : {};
+  const scripts = Object.keys(scriptsObj)
+    .filter((k) => typeof k === 'string' && /^[a-z0-9:_-]{1,40}$/i.test(k))
+    .slice(0, 20);
+
+  const topLevelEntries = listConfinedEntries(baseDir, '');
+  const srcCoreEntries = listConfinedEntries(baseDir, path.join('src', 'core')).map(
+    (name) => `src/core/${name}`,
+  );
+  const scriptEntries = listConfinedEntries(baseDir, 'scripts').map((name) => `scripts/${name}`);
+  const coreModules = [...srcCoreEntries, ...scriptEntries].slice(0, MAX_DIR_ENTRIES);
+  const componentFiles = listConfinedEntries(baseDir, path.join('src', 'components'))
+    .map((name) => `src/components/${name}`)
+    .slice(0, MAX_DIR_ENTRIES);
+  const hookFiles = listConfinedEntries(baseDir, path.join('src', 'hooks'))
+    .map((name) => `src/hooks/${name}`)
+    .slice(0, MAX_DIR_ENTRIES);
+  const typeFiles = listConfinedEntries(baseDir, path.join('src', 'types'))
+    .map((name) => `src/types/${name}`)
+    .slice(0, MAX_DIR_ENTRIES);
+
+  return {
+    projectName,
+    projectHost,
+    metadataName,
+    description,
+    packageName,
+    scripts,
+    topLevelEntries,
+    coreModules,
+    componentFiles,
+    hookFiles,
+    typeFiles,
+    observedAt: new Date().toISOString(),
+  };
+}
