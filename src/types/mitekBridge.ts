@@ -86,6 +86,8 @@ export interface BridgeChatSphericalSnapshot {
 }
 
 export interface BridgeChatMessage {
+  attachments?: import('../core/chatFiles').Attachment[];
+  documentExcerpt?: boolean;
   id: string;
   role: 'operator' | 'subagent' | 'system';
   senderName: string;

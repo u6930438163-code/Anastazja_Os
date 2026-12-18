@@ -1,8 +1,10 @@
+import { extensions, validateSelection, type Attachment } from '../core/chatFiles';
+import { shieldFetch } from '../core/clientShieldSession';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
-  BookmarkPlus,
+  BookmarkPlus, Paperclip, Download,
   Check,
   Copy,
   FileText,
@@ -28,14 +30,14 @@ import type {
 import { createDefaultSystemAccounts } from '../core/mitekShadowOsEngine';
 import { sanitizeMarkdownUrl } from '../core/safeMarkdownUrl';
 
-interface BridgeChatPanelProps {
+interface AnastazjaChatPanelProps {
   messages: BridgeChatMessage[];
   vmOs?: ShadowVmOsState;
   subagent?: MitekSubagentState;
   earthUplink?: EarthUplinkState;
   sending: boolean;
   busyAction: string | null;
-  onSend: (text: string, mode?: ChatInteractionMode) => Promise<boolean>;
+  onSend: (text: string, mode?: ChatInteractionMode, files?: File[]) => Promise<boolean>;
   onClear: () => void;
   onTogglePin: (messageId: string) => Promise<boolean>;
   onAiAccountAction: (payload: {
@@ -110,7 +112,7 @@ const ACCOUNT_FILE_TABS: { path: AccountFileKey; label: string }[] = [
   { path: '/home/anastazja_ai/sphere-context.json', label: 'sphere-context.json' },
 ];
 
-export const BridgeChatPanel: React.FC<BridgeChatPanelProps> = ({
+export const AnastazjaChatPanel: React.FC<AnastazjaChatPanelProps> = ({
   messages,
   vmOs,
   subagent,
@@ -125,6 +127,32 @@ export const BridgeChatPanel: React.FC<BridgeChatPanelProps> = ({
   onPulseEarth,
   onNavigateTab,
 }) => {
+  const picker = useRef<HTMLInputElement>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const [fileError, setFileError] = useState('');
+  const [reading, setReading] = useState(false);
+  function selectFiles(list: FileList | null) {
+    if (!list?.length || sending || reading) return;
+    try {
+      const next = [...files, ...Array.from(list)];
+      validateSelection(next);
+      setFiles(next);
+      setFileError('');
+    } catch (error) { setFileError((error as Error).message); }
+  }
+  async function download(file: Attachment) {
+    try {
+      const response = await shieldFetch('/api/chat/files/' + encodeURIComponent(file.id));
+      if (!response.ok) throw Error();
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = file.name;
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      setFileError('');
+    } catch { setFileError('Nie można pobrać pliku. Sprawdź sesję i dostępność załącznika.'); }
+  }
   const [input, setInput] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<ChatFilter>('all');
@@ -211,7 +239,21 @@ export const BridgeChatPanel: React.FC<BridgeChatPanelProps> = ({
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const trimmed = input.trim();
-    if (!trimmed || sending) return;
+    if (sending || reading) return;
+    if (files.length) {
+      setReading(true);
+      setFileError('');
+      try {
+        if (await onSend(trimmed || 'Odczytaj załączniki', mode, files)) {
+          setFiles([]);
+          setInput('');
+          setHistoryCursor(null);
+        }
+      } catch { setFileError('Nie udało się odczytać załącznika.'); }
+      finally { setReading(false); }
+      return;
+    }
+    if (!trimmed) return;
     const matchedSlash = SLASH_COMMANDS.find((c) => c.slash === trimmed.toLowerCase());
     const finalText = matchedSlash ? matchedSlash.command : trimmed;
     setInput('');
@@ -660,7 +702,7 @@ export const BridgeChatPanel: React.FC<BridgeChatPanelProps> = ({
                           <Copy className="h-3.5 w-3.5" />
                         )}
                       </button>
-                      {isOperator && (
+                      {isOperator && !msg.attachments?.length && (
                         <button
                           type="button"
                           title="Wyślij ponownie"
@@ -678,7 +720,7 @@ export const BridgeChatPanel: React.FC<BridgeChatPanelProps> = ({
                   </div>
 
                   <div className="max-w-none break-words text-sm leading-relaxed text-slate-200 [&_blockquote]:my-1.5 [&_blockquote]:rounded [&_blockquote]:border [&_blockquote]:border-violet-900/45 [&_blockquote]:bg-[#0a0715] [&_blockquote]:px-3 [&_blockquote]:py-2 [&_blockquote]:text-slate-300 [&_code]:font-mono [&_code]:text-violet-300 [&_ol]:my-1.5 [&_ol]:list-decimal [&_ol]:pl-5 [&_p]:my-1 [&_strong]:font-semibold [&_strong]:text-slate-100 [&_ul]:my-1.5 [&_ul]:list-disc [&_ul]:pl-5">
-                    <ReactMarkdown
+                    {msg.documentExcerpt ? <div className="whitespace-pre-wrap">{msg.content}</div> : <ReactMarkdown
                       remarkPlugins={[remarkGfm]}
                       urlTransform={sanitizeMarkdownUrl}
                       components={{
@@ -701,7 +743,15 @@ export const BridgeChatPanel: React.FC<BridgeChatPanelProps> = ({
                       }}
                     >
                       {msg.content}
-                    </ReactMarkdown>
+                    </ReactMarkdown>}
+                    {msg.attachments?.map(file => (
+                      <button key={file.id} type="button" onClick={() => void download(file)}
+                        title={'Pobierz ' + file.name}
+                        className="mt-2 flex max-w-full items-center gap-2 rounded-md border border-violet-700/60 bg-violet-950/40 px-2 py-1.5 text-xs text-violet-200 hover:bg-violet-900/50">
+                        <Download size={14} className="shrink-0" /><span className="truncate">{file.name}</span>
+                        <span className="shrink-0 text-slate-400">{Math.ceil(file.size / 1024)} KB</span>
+                      </button>
+                    ))}
                   </div>
 
                   {/* Inline Spherical S^2 + 0D Snapshot Telemetry */}
@@ -832,12 +882,34 @@ export const BridgeChatPanel: React.FC<BridgeChatPanelProps> = ({
             ))}
           </div>
 
-          <form onSubmit={handleSubmit} className="flex items-end gap-2">
+          {fileError && <p role="alert" className="mb-2 text-xs text-rose-300">{fileError}</p>}
+          {files.length > 0 && <div className="mb-2 flex flex-wrap gap-2">
+            {files.map((file, i) => <button key={i} type="button" disabled={reading || sending}
+              aria-label={'Usuń ' + file.name} title={'Usuń ' + file.name}
+              onClick={() => { setFiles(files.filter((_, n) => n !== i)); setFileError(''); }}
+              className="flex max-w-full items-center gap-1.5 rounded-md border border-violet-800/60 bg-violet-950/40 px-2 py-1 text-xs text-violet-200 hover:border-violet-500">
+              <FileText size={14} /><span className="truncate">{file.name}</span>
+              <span className="shrink-0">{Math.ceil(file.size / 1024)} KB</span><X size={14} />
+            </button>)}
+            <span className="self-center text-xs text-slate-400">{reading ? 'Przesyłanie i odczyt…' : 'Odczyt lokalny'} · Pliki: {files.length}</span>
+          </div>}
+          <form onSubmit={handleSubmit} className="flex items-end gap-2"
+            onDragOver={e => e.preventDefault()} onDrop={e => { e.preventDefault(); selectFiles(e.dataTransfer.files); }}>
+            <input ref={picker} type="file" hidden multiple accept={extensions.map(ext => '.' + ext).join(',')}
+              onChange={e => { selectFiles(e.target.files); e.target.value = ''; }} />
+            <button type="button" disabled={sending || reading} aria-label="Dodaj załączniki"
+              title="DOCX, PDF, JPG, PNG, WebP, TXT, MD, CSV, JSON · wybierz wiele plików"
+              onClick={() => picker.current?.click()}
+              className="grid h-[46px] w-10 shrink-0 place-items-center rounded-md border border-violet-800/60 bg-violet-950/40 text-violet-200 hover:bg-violet-900/60">
+              <Paperclip size={18} />
+            </button>
             <label className="sr-only" htmlFor="anastazja-chat-input">
               Wiadomość do zintegrowanej SI Anastazja_Os
             </label>
             <textarea
               id="anastazja-chat-input"
+              disabled={reading}
+              onPaste={e => { if (e.clipboardData.files.length) { e.preventDefault(); selectFiles(e.clipboardData.files); } }}
               rows={2}
               value={input}
               onChange={(e) => {
@@ -871,11 +943,11 @@ export const BridgeChatPanel: React.FC<BridgeChatPanelProps> = ({
                 }
               }}
               placeholder="Napisz wiadomość, wpisz / dla poleceń lub wydaj rozkaz subagentowi Anastazja_Os (↑/↓ historia)…"
-              className="min-h-[46px] flex-1 resize-none rounded-md border border-violet-900/60 bg-[#07050f] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500"
+              className="min-h-[46px] min-w-0 flex-1 resize-none rounded-md border border-violet-900/60 bg-[#07050f] px-3 py-2 text-sm text-slate-100 placeholder:text-slate-500"
             />
             <button
               type="submit"
-              disabled={sending || !input.trim()}
+              disabled={sending || reading || (!input.trim() && !files.length)}
               className="inline-flex h-[46px] cursor-pointer items-center gap-1.5 rounded-md bg-violet-600 px-4 text-sm font-semibold text-white hover:bg-violet-500 whitespace-nowrap shrink-0 disabled:opacity-50"
             >
               <Send className="h-4 w-4" />

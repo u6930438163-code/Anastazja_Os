@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import { Sparkles } from 'lucide-react';
-import { useMitekBridge } from './hooks/useMitekBridge';
-import { BridgeChatPanel } from './components/BridgeChatPanel';
+import { useAnastazjaBridge } from './hooks/useAnastazjaBridge';
+import { AnastazjaChatPanel } from './components/AnastazjaChatPanel';
 import { DoubleVpnPanel } from './components/DoubleVpnPanel';
 import { EarthNetworkPanel } from './components/EarthNetworkPanel';
 import { MissionLogPanel } from './components/MissionLogPanel';
-import { ShadowVmOsPanel } from './components/ShadowVmOsPanel';
+import { AnastazjaOsPanel } from './components/AnastazjaOsPanel';
 import { SolarDefensePanel } from './components/SolarDefensePanel';
 import { createInitialShadowVmOsState } from './core/mitekShadowOsEngine';
 
@@ -63,7 +63,7 @@ export default function App() {
     rebalanceOsResources,
     configureOsDisplay,
     projectInSphere,
-  } = useMitekBridge();
+  } = useAnastazjaBridge();
 
   useEffect(() => {
     const disp = state?.vmOs?.display;
@@ -205,7 +205,7 @@ export default function App() {
       <main className="mx-auto w-full max-w-[1920px] flex-1 p-4 sm:p-5 lg:min-h-0">
         {activeTab === 'os' && (
           <div className="lg:h-full lg:overflow-y-auto">
-            <ShadowVmOsPanel
+            <AnastazjaOsPanel
               vmOs={state.vmOs ?? createInitialShadowVmOsState()}
               subagent={state.subagent}
               projectSnapshot={subagentProjectSnapshot}
@@ -236,14 +236,14 @@ export default function App() {
 
         {activeTab === 'chat' && (
           <div className="lg:h-full lg:min-h-0">
-            <BridgeChatPanel
+            <AnastazjaChatPanel
               messages={state.chatMessages}
               vmOs={state.vmOs}
               subagent={state.subagent}
               earthUplink={state.earthUplink}
               sending={sendingChat}
               busyAction={busyAction}
-              onSend={(text, chatMode) => sendChatMessage(text, 'linux_shadow_si_vm', 'builtin', chatMode)}
+              onSend={(text, chatMode, files) => sendChatMessage(text, 'linux_shadow_si_vm', 'builtin', chatMode, files)}
               onClear={() => {
                 void clearChat();
               }}

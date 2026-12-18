@@ -34,7 +34,7 @@ export interface BridgeConfigPatch {
   shieldActive?: boolean;
 }
 
-export function useMitekBridge() {
+export function useAnastazjaBridge() {
   const [state, setState] = useState<MitekBridgeState | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -293,6 +293,7 @@ export function useMitekBridge() {
       channel?: ChatChannelId,
       engineMode?: ChatEngineMode,
       chatMode?: ChatInteractionMode,
+      attachments?: File[],
     ): Promise<boolean> => {
       const text = rawText.trim();
       if (!text) return false;
@@ -319,16 +320,16 @@ export function useMitekBridge() {
           : prev,
       );
       try {
+        const message = JSON.stringify({ text, operatorName: 'Mateusz Mitek', channel: targetChannel, engineMode, chatMode });
+        const form = attachments?.length ? new FormData() : null;
+        if (form && attachments) {
+          form.append('message', message);
+          for (const file of attachments) form.append('files', file);
+        }
         const res = await shieldFetch('/api/chat/send', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            text,
-            operatorName: 'Mateusz Mitek',
-            channel: targetChannel,
-            ...(engineMode ? { engineMode } : {}),
-            ...(chatMode ? { chatMode } : {}),
-          }),
+          headers: form ? undefined : { 'Content-Type': 'application/json' },
+          body: form ?? message,
         });
         const data = await res.json().catch(() => ({}));
         if (data?.rotatedSession && typeof data.rotatedSession.token === 'string') {

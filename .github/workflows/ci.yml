@@ -28,3 +28,5 @@ jobs:
       - run: bun run build
       - run: bash -n scripts/run-double-vpn.sh
       - run: node scripts/audit-dependencies.mjs
+      - run: node scripts/sbom.mjs > "$RUNNER_TEMP/sbom.cdx.json"
+      - run: sha256sum bun.lock "$RUNNER_TEMP/sbom.cdx.json" dist/index.html dist/assets/*

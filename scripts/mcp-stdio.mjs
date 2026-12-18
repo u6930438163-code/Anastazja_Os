@@ -83,6 +83,11 @@ const tools = [
   },
 ];
 
+// Enforce the same capability set at discovery and dispatch.
+const enabledTools = tools.filter(tool =>
+  tool.annotations.readOnlyHint || process.env.SHADOW_MCP_ALLOW_EXECUTE === '1'
+);
+
 const safeString = value => typeof value === 'string' ? value.slice(0, 160) : null;
 const safeNumber = value => typeof value === 'number' && Number.isFinite(value) ? value : null;
 const safeBoolean = value => typeof value === 'boolean' ? value : null;
@@ -362,10 +367,10 @@ async function handle(line) {
   }
   if (method === 'ping') return respond(id, {});
   if (!ready) return error(id, -32002, 'Initialize the MCP session first');
-  if (method === 'tools/list') return respond(id, { tools });
+  if (method === 'tools/list') return respond(id, { tools: enabledTools });
   if (method !== 'tools/call') return error(id, -32601, 'Method not found');
   const name = params?.name;
-  if (!tools.some(t => t.name === name)) return error(id, -32602, 'Unknown tool');
+  if (!enabledTools.some(t => t.name === name)) return error(id, -32602, 'Unknown tool');
   const args = params?.arguments ?? {};
   if (!args || typeof args !== 'object' || Array.isArray(args)) return error(id, -32602, 'Invalid arguments');
   if (name === 'anastazja_os_execute' || name === 'mitek1_subagent_execute' || name === 'linux_shadow_si_vm_execute') {

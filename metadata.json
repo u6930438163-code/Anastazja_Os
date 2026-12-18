@@ -1,8 +1,6 @@
 {
-  "name": "Anastazja_OS host: Binary_hyperspace",
-  "description": "System ze zintegrowanym SI binarnoelektryczny.",
+  "name": "Anastazja_Os",
+  "description": "Panel operatora, lokalny silnik A100, czat z wieloma załącznikami i wirtualny system Anastazja_Os.",
   "requestFramePermissions": [],
-  "majorCapabilities": [
-    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
-  ]
+  "majorCapabilities": []
 }

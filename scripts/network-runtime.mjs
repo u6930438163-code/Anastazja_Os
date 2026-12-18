@@ -6,6 +6,7 @@ import dgram from 'node:dgram';
 const proofDir = '/run/shadow-double-vpn';
 let paused = false;
 let installed = false;
+// Compatibility flag for the simulated bridge only. It never authorizes host traffic.
 let vpnDisabled = false;
 
 export function setVpnDisabled(value) {
@@ -13,7 +14,7 @@ export function setVpnDisabled(value) {
 }
 
 export function isVpnDisabled() {
-  return vpnDisabled || process.env.SHADOW_DISABLE_VPN === 'true' || process.env.DISABLE_VPN === 'true';
+  return vpnDisabled;
 }
 
 const outboundTcp = new Set();
@@ -56,7 +57,6 @@ export function readVerifiedVpnProof() {
   return proof?.hop1 === true && proof.hop2 === true && proof.firewall === true ? proof : null;
 }
 export function isDoubleVpnVerified() {
-  if (isVpnDisabled()) return true;
   return !paused && readVerifiedVpnProof() !== null;
 }
 export function setNetworkPaused(value) {
@@ -64,7 +64,6 @@ export function setNetworkPaused(value) {
   if (paused) disconnectOutbound();
 }
 export function requireDoubleVpn() {
-  if (isVpnDisabled()) return;
   if (!isDoubleVpnVerified()) throw new Error('DOUBLE_VPN_REQUIRED: brak zweryfikowanego podwójnego tunelu; połączenie odrzucone.');
 }
 export function installNetworkGuard() {

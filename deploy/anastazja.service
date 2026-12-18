@@ -1,0 +1,40 @@
+[Unit]
+Description=Anastazja Os local production server
+After=network.target
+
+[Service]
+Type=simple
+User=anastazja
+Group=anastazja
+StateDirectory=anastazja
+StateDirectoryMode=0700
+WorkingDirectory=/opt/anastazja
+Environment=NODE_ENV=production SHADOW_RUNTIME_STATE_DIR=/var/lib/anastazja
+EnvironmentFile=/etc/anastazja/operator.env
+ExecStartPre=/usr/bin/env node -e "if (!/^[a-f0-9]{64}$/i.test(process.env.SHADOW_ADMIN_TOKEN)) process.exit(1)"
+ExecStart=/usr/bin/env node --import tsx server.ts
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictSUIDSGID=yes
+LockPersonality=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+UMask=0077
+LimitCORE=0
+TasksMax=128
+MemoryMax=1G
+
+[Install]
+WantedBy=multi-user.target

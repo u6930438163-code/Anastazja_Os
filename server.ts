@@ -1,10 +1,11 @@
+import { attachmentStore } from './src/core/attachmentStore.ts';
 import {
   installNetworkGuard,
   isKernelIsolationActive,
   readVerifiedVpnProof,
   setVpnDisabled,
 } from './scripts/network-runtime.mjs';
-import { atomicPrivateWriteFile, ensurePrivateDirectory, readPrivateFile } from './src/core/privateRuntimeStore.ts';
+import { atomicPrivateWriteFile, ensurePrivateDirectory, loadSnapshot, saveSnapshot, readPrivateFile, parseAdminRecord } from './src/core/privateRuntimeStore.ts';
 import { enforceRuntimeVpn } from './src/core/runtimeVpn.ts';
 import {
   ADMIN_PASSCODE_MIN_LENGTH,
@@ -85,8 +86,6 @@ import {
 } from './src/core/solarDefenseEngine.ts';
 import {
   classifyNeuralApiError,
-  generateA100NeuralMissionTurn,
-  neuralReply,
 } from './src/core/a100NeuralClient.ts';
 import type {
   BridgeChannelMode,
@@ -145,18 +144,7 @@ const ADMIN_AUTH_FILE = path.join(DATA_DIR, 'shadow-admin-auth.json');
 let persistedAdminAuthInvalid = false;
 function readPersistedAdminAuth(): AdminPasscodeRecord | null {
   try {
-    const raw = JSON.parse(readPrivateFile(ADMIN_AUTH_FILE, 4096)) as Partial<AdminPasscodeRecord>;
-    if (
-      raw &&
-      (raw.version === 1 || raw.version === 2) &&
-      typeof raw.salt === 'string' &&
-      typeof raw.hash === 'string' &&
-      /^[0-9a-f]{32}$/i.test(raw.salt) &&
-      /^[0-9a-f]{128}$/i.test(raw.hash)
-    ) {
-      return raw as AdminPasscodeRecord;
-    }
-    persistedAdminAuthInvalid = true;
+    return parseAdminRecord(readPrivateFile(ADMIN_AUTH_FILE, 4096));
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code !== 'ENOENT') persistedAdminAuthInvalid = true;
   }
@@ -178,13 +166,10 @@ function timingSafeTextEqual(a: string, b: string): boolean {
 }
 
 function getAdminAuthMode(): 'loopback' | 'claim_required' | 'token_required' {
-  if (ingress.studioPreview) {
-    return 'loopback';
-  }
   if (process.env.SHADOW_ADMIN_TOKEN?.trim()) {
     return 'token_required';
   }
-  if (ingress.preview || !isProd) {
+  if (!isProd && !cachedAdminAuthRecord && !persistedAdminAuthInvalid) {
     return 'loopback';
   }
   if (cachedAdminAuthRecord || persistedAdminAuthInvalid) {
@@ -207,7 +192,7 @@ function isAuthorizedAdminRequest(req: express.Request): boolean {
   // Keep the API's bearer header and accept UTF-8 passwords via JSON for local logins.
   const candidate = !expected && !ingress.remote && !header && typeof req.body?.passcode === 'string'
     ? req.body.passcode.trim() : header;
-  if (getAdminAuthMode() === 'loopback' && (ingress.preview || isDirectLoopbackRequest(req, PORT))) {
+  if (getAdminAuthMode() === 'loopback' && isDirectLoopbackRequest(req, PORT)) {
     return true;
   }
   if (expected) {
@@ -221,57 +206,39 @@ function isAuthorizedAdminRequest(req: express.Request): boolean {
   return false;
 }
 
-function loadInitialBridgeState(): { state: MitekBridgeState; bootstrappedFreshStudio: boolean } {
+function loadInitialBridgeState(): MitekBridgeState {
   const proof = readVerifiedVpnProof();
   const fallback = createInitialMitekBridgeState(undefined, proof ? new Date(proof.timestamp).toISOString() : null);
-  try {
-    const raw = readPrivateFile(STATE_FILE, 2 * 1024 * 1024);
-    const parsed = JSON.parse(raw) as Partial<MitekBridgeState>;
-    if (parsed && typeof parsed === 'object' && parsed.bridge && parsed.doubleVpn) {
-      return {
-        bootstrappedFreshStudio: false,
-        state: syncSubagentState({
-          ...fallback,
-          ...parsed,
-          bridge: { ...fallback.bridge, ...parsed.bridge },
-          doubleVpn: { ...fallback.doubleVpn, ...parsed.doubleVpn },
-          localLockdown: parsed.localLockdown ?? fallback.localLockdown,
-          subagent: parsed.subagent ? { ...fallback.subagent, ...parsed.subagent } : fallback.subagent,
-          solarDefense: parsed.solarDefense ?? fallback.solarDefense,
-          activeChatChannel:
-            parsed.activeChatChannel === 'mitek_1' ||
-            parsed.activeChatChannel === 'linux_shadow_si_vm' ||
-            parsed.activeChatChannel === 'all'
-              ? parsed.activeChatChannel
-              : fallback.activeChatChannel,
-          chatEngineMode: 'builtin',
-          chatMessages: Array.isArray(parsed.chatMessages) ? sanitizeServerChatHistory(parsed.chatMessages, 120) : fallback.chatMessages,
-          missionLog: Array.isArray(parsed.missionLog) ? parsed.missionLog.slice(0, 80) : fallback.missionLog,
-        }),
-      };
-    }
-  } catch {
-    // use clean initial state
-  }
-  if (ingress.studioPreview) {
-    const projectSnapshot = collectAiStudioProjectSnapshot(
-      WORKSPACE_ROOT,
-      'Anastazja_Os',
-      'Binarna Hiperprzestrzeń',
-    );
-    const connected = connectAnastazjaOsSubagent(fallback, {
-      channel: 'aistudio_api',
-      projectSnapshot,
-      enableDirectModeIfUnverified: true,
-      commandText: 'Podłącz subagenta sztucznej inteligencji Anastazja_Os do przetwarzania poleceń w tym projekcie w AI Studio',
-    });
-    return { state: connected.state, bootstrappedFreshStudio: true };
-  }
-  return { state: fallback, bootstrappedFreshStudio: false };
+  const parsed = loadSnapshot(STATE_FILE) as Partial<MitekBridgeState> | null;
+  if (!parsed) return fallback;
+  return syncSubagentState({
+    ...fallback,
+    ...parsed,
+    bridge: { ...fallback.bridge, ...parsed.bridge },
+    doubleVpn: { ...fallback.doubleVpn, ...parsed.doubleVpn },
+    localLockdown: parsed.localLockdown ?? fallback.localLockdown,
+    subagent: parsed.subagent ? { ...fallback.subagent, ...parsed.subagent } : fallback.subagent,
+    solarDefense: parsed.solarDefense ?? fallback.solarDefense,
+    activeChatChannel:
+      parsed.activeChatChannel === 'mitek_1' ||
+      parsed.activeChatChannel === 'linux_shadow_si_vm' ||
+      parsed.activeChatChannel === 'all'
+        ? parsed.activeChatChannel
+        : fallback.activeChatChannel,
+    chatEngineMode: 'builtin',
+    chatMessages: Array.isArray(parsed.chatMessages) ? sanitizeServerChatHistory(parsed.chatMessages, 120) : fallback.chatMessages,
+    missionLog: Array.isArray(parsed.missionLog) ? parsed.missionLog.slice(0, 80) : fallback.missionLog,
+  });
 }
 
-const initialBoot = loadInitialBridgeState();
-let bridgeState: MitekBridgeState = initialBoot.state;
+let bridgeState = loadInitialBridgeState();
+const chatFiles = attachmentStore(RUNTIME_MIRROR_ROOT);
+const currentFiles = () => bridgeState.chatMessages.flatMap(m => m.attachments ?? []);
+function pruneFiles() {
+  try { chatFiles.prune(new Set(currentFiles().map(f => f.id))); }
+  catch { console.warn('Nie udało się usunąć nieużywanych załączników.'); }
+}
+pruneFiles();
 if (bridgeState.doubleVpn?.vpnDisabled) {
   setVpnDisabled(true);
 }
@@ -366,34 +333,28 @@ function writeSubagentManifest(): void {
 }
 
 refreshVerifiedNetworkState();
-if (initialBoot.bootstrappedFreshStudio) {
-  try {
-    atomicPrivateWriteFile(STATE_FILE, JSON.stringify(bridgeState));
-  } catch {
-    // non-fatal initial persist
-  }
-}
 writeSubagentManifest();
 writeHostConfigs();
 
-let persistTimer: NodeJS.Timeout | null = null;
-function schedulePersist(): void {
-  refreshVerifiedNetworkState();
-  if (persistTimer) return;
-  persistTimer = setTimeout(() => {
-    persistTimer = null;
-    try {
-      const compact: MitekBridgeState = {
-        ...bridgeState,
-        chatMessages: sanitizeServerChatHistory(bridgeState.chatMessages, 120),
-        missionLog: bridgeState.missionLog.slice(0, 80),
-      };
-      atomicPrivateWriteFile(STATE_FILE, JSON.stringify(compact));
-      writeSubagentManifest();
-    } catch (err) {
-      console.error('[mitek1-bridge] Persist failed:', err);
-    }
-  }, 250);
+function persistNow(client?: express.Response | WebSocket): boolean {
+  try {
+    refreshVerifiedNetworkState();
+    // Commit before acknowledging the mutation, without a pending timer.
+    saveSnapshot(STATE_FILE, {
+      ...bridgeState,
+      chatMessages: sanitizeServerChatHistory(bridgeState.chatMessages, 120),
+      missionLog: bridgeState.missionLog.slice(0, 80),
+    });
+    pruneFiles();
+    writeSubagentManifest();
+    return true;
+  } catch {
+    const message = 'Nie zapisano stanu. Sprawdź wolne miejsce, uprawnienia i limit 2 MiB.';
+    console.error(message);
+    if (client instanceof WebSocket) client.close(1011, 'State persistence failed');
+    else if (client && !client.headersSent) client.status(500).json({ ok: false, error: message });
+    return false;
+  }
 }
 
 let activeChatMutations = 0;
@@ -450,6 +411,7 @@ function broadcastWs(message: WsServerMessage): void {
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.disable('x-powered-by');
   app.set('trust proxy', false);
 
   app.enable('case sensitive routing');
@@ -458,7 +420,25 @@ async function startServer(): Promise<void> {
 
   const securityTracker = createRuntimeSecurityTracker();
 
+  let auditWindow = 0;
+  let auditCount = 0;
   app.use((req, res, next) => {
+    // Bound journal volume and never record client-controlled fields.
+    res.once('finish', () => {
+      const status = res.statusCode;
+      if (![401, 403, 429].includes(status) && status < 500) return;
+      const now = Date.now();
+      if (now >= auditWindow) {
+        auditWindow = now + 60_000;
+        auditCount = 0;
+      }
+      if (++auditCount <= 60) console.warn(JSON.stringify({ event: 'http_rejected', status, time: now }));
+      else if (auditCount === 61) console.warn(JSON.stringify({ event: 'audit_throttled', time: now }));
+    });
+    const isApi = req.path.startsWith('/api/');
+    applyHardenedSecurityHeaders(res, {
+      isApi, isHttps: ingress.preview, isProd, preview: ingress.preview,
+    });
     if (vpnReady() && ingress.allows(req)) return next();
     securityTracker.metrics.unauthorizedConnectionsBlocked += 1;
     securityTracker.antiEavesdropShield.recordBlockedAttempt(
@@ -544,12 +524,8 @@ async function startServer(): Promise<void> {
     }
   };
 
-  // Global security headers + probe block
+  // Block suspicious probe paths
   app.use((req, res, next) => {
-    const isApi = req.path.startsWith('/api/');
-    applyHardenedSecurityHeaders(res, {
-      isApi, isHttps: ingress.preview, isProd, preview: ingress.preview,
-    });
     if (isSuspiciousProbePath(req.path)) {
       securityTracker.metrics.intrusionProbesBlocked += 1;
       securityTracker.antiEavesdropShield.recordBlockedAttempt(
@@ -868,7 +844,7 @@ async function startServer(): Promise<void> {
           ...bridgeState.missionLog,
         ].slice(0, 80),
       };
-      schedulePersist();
+      persistNow();
       broadcastWs({ type: 'bridge:state', state: bridgeState });
     }
     return reason;
@@ -972,7 +948,7 @@ async function startServer(): Promise<void> {
       source: 'ui',
     });
     bridgeState = result.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     if (!result.ok) {
       res.status(403).json({ ok: false, error: result.error, state: bridgeState });
@@ -988,7 +964,7 @@ async function startServer(): Promise<void> {
     }
     const result = disconnectMitekBridge(bridgeState, { source: 'ui' });
     bridgeState = result.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: result.summary, state: bridgeState });
   });
@@ -1020,7 +996,7 @@ async function startServer(): Promise<void> {
       return;
     }
     bridgeState = result.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: result.summary, state: bridgeState });
   });
@@ -1037,7 +1013,7 @@ async function startServer(): Promise<void> {
     }
     const result = runBridgeHandshakePing(bridgeState, { source: 'ui' });
     bridgeState = result.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     if (!result.ok) {
       res.status(400).json({ ok: false, error: result.error, state: bridgeState });
@@ -1067,7 +1043,7 @@ async function startServer(): Promise<void> {
       return;
     }
     bridgeState = result.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, blocked: result.blocked, summary: result.summary, state: bridgeState });
   });
@@ -1079,7 +1055,7 @@ async function startServer(): Promise<void> {
     }
     const result = disableVpnCompletely(bridgeState, { source: 'ui' });
     bridgeState = result.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: result.summary, state: bridgeState });
   });
@@ -1096,7 +1072,7 @@ async function startServer(): Promise<void> {
     const active = req.body.active;
     const result = setBridgeAirGap(bridgeState, active, { source: 'ui' });
     bridgeState = result.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, active: bridgeState.localLockdown.active, summary: result.summary, state: bridgeState });
   });
@@ -1163,7 +1139,6 @@ async function startServer(): Promise<void> {
       try {
         const result = await executeMitek1SubagentCommand(bridgeState, command, {
           channel: 'aistudio_api',
-          apiKey: process.env.GEMINI_API_KEY,
           projectSnapshot,
           workspaceRoot: WORKSPACE_ROOT,
         });
@@ -1175,7 +1150,7 @@ async function startServer(): Promise<void> {
         const rotated = result.actions.some((a) => a.action === 'rotate_security_keys')
           ? rotateActiveOperatorChannelKeys(req, res)
           : null;
-        schedulePersist();
+        if (!persistNow(res)) return;
         broadcastWs({ type: 'bridge:state', state: bridgeState });
         res.status(result.ok ? 200 : 403).json({
           ok: result.ok,
@@ -1215,13 +1190,13 @@ async function startServer(): Promise<void> {
     const result = connectAnastazjaOsSubagent(bridgeState, {
       channel: 'aistudio_api',
       projectSnapshot,
-      enableDirectModeIfUnverified: ingress.studioPreview && !bridgeState.localLockdown.active,
+      enableDirectModeIfUnverified: false,
     });
     bridgeState = result.state;
     if (bridgeState.doubleVpn?.vpnDisabled) {
       setVpnDisabled(true);
     }
-    schedulePersist();
+    if (!persistNow(res)) return;
     writeSubagentManifest();
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.status(result.ok ? 200 : 403).json({
@@ -1294,7 +1269,7 @@ async function startServer(): Promise<void> {
     }
     const next = setSubagentAutonomousMode(bridgeState, body.enabled, { source: 'ui' });
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: next.summary, state: bridgeState });
   });
@@ -1318,7 +1293,7 @@ async function startServer(): Promise<void> {
         appendMissionLogEntry: true,
       });
     }
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     if (!cycle.ran) {
       const blocked =
@@ -1355,7 +1330,7 @@ async function startServer(): Promise<void> {
     if (action === 'enable') {
       const enabled = activateAnastazjaEvolutionMode(bridgeState, { source: 'ui' });
       bridgeState = syncSubagentState(enabled.state);
-      schedulePersist();
+      if (!persistNow(res)) return;
       broadcastWs({ type: 'bridge:state', state: bridgeState });
       res.json({ ok: true, summary: enabled.summary, state: bridgeState });
       return;
@@ -1364,7 +1339,7 @@ async function startServer(): Promise<void> {
     if (action === 'disable') {
       const paused = setAnastazjaEvolutionMode(bridgeState, false, { source: 'ui' });
       bridgeState = syncSubagentState(paused.state);
-      schedulePersist();
+      if (!persistNow(res)) return;
       broadcastWs({ type: 'bridge:state', state: bridgeState });
       res.json({ ok: true, summary: paused.summary, state: bridgeState });
       return;
@@ -1376,7 +1351,7 @@ async function startServer(): Promise<void> {
       return;
     }
     bridgeState = syncSubagentState(step.state);
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: step.summary, mutation: step.mutation, state: bridgeState });
   });
@@ -1401,7 +1376,7 @@ async function startServer(): Promise<void> {
       { source: 'ui' },
     );
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: next.summary, state: bridgeState });
   });
@@ -1419,7 +1394,7 @@ async function startServer(): Promise<void> {
       return;
     }
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, added: next.added, summary: next.summary, state: bridgeState });
   });
@@ -1442,7 +1417,7 @@ async function startServer(): Promise<void> {
       return;
     }
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: next.summary, state: bridgeState });
   });
@@ -1471,7 +1446,7 @@ async function startServer(): Promise<void> {
       return;
     }
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, unit: next.unit, summary: next.summary, state: bridgeState });
   });
@@ -1499,7 +1474,7 @@ async function startServer(): Promise<void> {
       return;
     }
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, unit: next.unit, summary: next.summary, state: bridgeState });
   });
@@ -1511,7 +1486,7 @@ async function startServer(): Promise<void> {
     }
     const next = runSolarDefensePatrolCycle(bridgeState, { source: 'ui' });
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     if (!next.ran) {
       res.status(400).json({ ok: false, error: next.summary, state: bridgeState });
@@ -1527,7 +1502,7 @@ async function startServer(): Promise<void> {
     }
     const next = simulateOffWorldPerimeterIntercept(bridgeState, { source: 'ui' });
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, blocked: next.blocked, summary: next.summary, state: bridgeState });
   });
@@ -1542,13 +1517,43 @@ async function startServer(): Promise<void> {
       req.body && typeof req.body === 'object' && !Array.isArray(req.body)
         ? (req.body as Record<string, unknown>)
         : null;
-    const command = typeof body?.command === 'string' ? body.command.replace(/\0/g, '').trim() : '';
-    if (!command || command.length > 2048) {
-      res.status(400).json({ ok: false, error: 'Podaj polecenie systemu OS VM (1–2048 znaków).' });
+    const command = typeof body?.command === 'string' ? body.command.trim() : '';
+    if (!command || command.includes('\0') || command.length > 4096) {
+      res.status(400).json({ ok: false, error: 'Podaj polecenie bez znaku NUL (1–4096 znaków).' });
       return;
     }
 
     await runOperatorTask(req, res, async () => {
+      // Only explicit operator input reaches the host. Never dispatch model output.
+      if (/^\/host\b/i.test(command)) {
+        if (getAdminAuthMode() !== 'token_required' || bridgeState.localLockdown.active) {
+          res.status(403).json({ ok: false, error: 'Wymagane logowanie operatora i wyłączony tryb izolacji.' });
+          return;
+        }
+        if (command === '/host help') {
+          res.json({ ok: true, reply: '/host status — zasoby serwera. /host report — zapisz najnowszy raport.' });
+          return;
+        }
+        if (command !== '/host status' && command !== '/host report') {
+          res.status(400).json({ ok: false, error: 'Nieznana operacja hosta. Wpisz /host help.' });
+          return;
+        }
+        const disk = fs.statfsSync(DATA_DIR);
+        const report = {
+          timestamp: new Date().toISOString(),
+          platform: os.platform(),
+          uptimeSeconds: Math.floor(os.uptime()),
+          freeMemoryBytes: os.freemem(),
+          freeDiskBytes: disk.bavail * disk.bsize,
+        };
+        const output = JSON.stringify(report, null, 2);
+        if (command === '/host report') {
+          atomicPrivateWriteFile(path.join(DATA_DIR, 'host-report.json'), output);
+          console.info(JSON.stringify({ event: 'host_report_saved', time: report.timestamp }));
+        }
+        res.json({ ok: true, reply: command === '/host report' ? 'Zapisano data/host-report.json\n' + output : output });
+        return;
+      }
       const startedAt = Date.now();
       const nowIso = new Date().toISOString();
       const anastazjaMode = isAnastazjaOsState(bridgeState.vmOs);
@@ -1567,45 +1572,8 @@ async function startServer(): Promise<void> {
         nowIso,
         projectSnapshot,
       );
-      let reply = execRes.matched ? execRes.replyText : '';
-
-      if (!execRes.matched) {
-        const apiKey = process.env.GEMINI_API_KEY?.trim() || '';
-        const canUseNeural =
-          Boolean(apiKey) &&
-          !bridgeState.localLockdown?.active &&
-          (Boolean(bridgeState.doubleVpn?.tunnelActive) ||
-            Boolean(bridgeState.doubleVpn?.vpnDisabled) ||
-            bridgeState.doubleVpn?.enforceDoubleVpnOnly === false);
-        if (canUseNeural) {
-          const revision = bridgeState.syncRevision;
-          try {
-            const neural = await generateA100NeuralMissionTurn(bridgeState, command, {
-              apiKey,
-              nowIso,
-              projectSnapshot,
-              channelLabel: anastazjaMode
-                ? 'Powłoka Anastazja_Os (Subagent AI Studio)'
-                : 'Powłoka MitekOS ShadowVM (Linux_shadow_si_vm)',
-            });
-            if (!canMutate(req, res, revision)) return;
-            reply = neuralReply(neural, 'linuxVm');
-          } catch (err) {
-            if (!canMutate(req, res, revision)) return;
-            const classified = classifyNeuralApiError(err);
-            res.status(502).json({
-              ok: false,
-              error: classified.userMessage,
-              state: bridgeState,
-            });
-            return;
-          }
-        } else {
-          reply = anastazjaMode
-            ? 'Tryb Air-Gap / offline lokalny: powłoka Anastazja_Os obsługuje bezpośrednio komendy OS (`uname -a`, `ps`, `ls /`, `cat /etc/anastazja/system.conf`, `Audyt podsłuchu`, `Pełny raport systemu`), a po wyłączeniu Air-Gap aktywuje pełny silnik konwersacyjny A100.'
-            : 'Tryb Air-Gap / offline lokalny: powłoka MitekOS ShadowVM obsługuje bezpośrednio komendy OS (`uname -a`, `ps`, `ls /`, `cat /etc/mitek1/host.conf`, `Audyt podsłuchu`, `Pełny raport systemu`), a po wyłączeniu Air-Gap aktywuje pełny silnik konwersacyjny A100 dla dowolnych poleceń w języku naturalnym.';
-        }
-      }
+      const reply = execRes.matched ? execRes.replyText :
+        'Nie rozpoznano polecenia. Spróbuj uname -a, ps, ls / lub /host help. Pytania o dokumenty wpisz w czacie.';
 
       const actionStatus = execRes.actions.some((a) => a.status === 'error')
         ? 'error'
@@ -1624,7 +1592,7 @@ async function startServer(): Promise<void> {
       const rotated = execRes.actions.some((a) => a.action === 'rotate_security_keys')
         ? rotateActiveOperatorChannelKeys(req, res)
         : null;
-      schedulePersist();
+      if (!persistNow(res)) return;
       broadcastWs({ type: 'bridge:state', state: bridgeState });
       res.json({
         ok: true,
@@ -1658,7 +1626,7 @@ async function startServer(): Promise<void> {
       operation as 'start' | 'stop' | 'restart' | 'spawn',
     );
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     if (!next.ok) {
       res.status(400).json({ ok: false, error: next.summary, state: bridgeState });
@@ -1690,7 +1658,7 @@ async function startServer(): Promise<void> {
       { content },
     );
     bridgeState = next.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     if (!next.ok) {
       res.status(400).json({ ok: false, error: next.summary, state: bridgeState });
@@ -1708,7 +1676,7 @@ async function startServer(): Promise<void> {
       const migrated = decommissionMitekAndVmToAnastazjaOs(bridgeState, { source: 'subagent' });
       bridgeState = syncSubagentState(migrated.state);
       purgeLegacyRuntimeArtifactsFromDisk();
-      schedulePersist();
+      if (!persistNow(res)) return;
       writeSubagentManifest();
       broadcastWs({ type: 'bridge:state', state: bridgeState });
       res.json({ ok: true, summary: migrated.summary, reply: migrated.replyText, state: bridgeState });
@@ -1716,7 +1684,7 @@ async function startServer(): Promise<void> {
     }
     const purged = decommissionLegacyProject(bridgeState, { source: 'ui' });
     bridgeState = purged.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: purged.summary, reply: purged.replyText, state: bridgeState });
   });
@@ -1732,7 +1700,7 @@ async function startServer(): Promise<void> {
     });
     bridgeState = syncSubagentState(migrated.state);
     purgeLegacyRuntimeArtifactsFromDisk();
-    schedulePersist();
+    if (!persistNow(res)) return;
     writeSubagentManifest();
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({
@@ -1766,7 +1734,7 @@ async function startServer(): Promise<void> {
     }
     bridgeState = nextState;
     purgeLegacyRuntimeArtifactsFromDisk();
-    schedulePersist();
+    if (!persistNow(res)) return;
     writeSubagentManifest();
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({
@@ -1798,7 +1766,7 @@ async function startServer(): Promise<void> {
         commandText: input,
       });
       bridgeState = activated.state;
-      schedulePersist();
+      if (!persistNow(res)) return;
       broadcastWs({ type: 'bridge:state', state: bridgeState });
       res.json({
         ok: true,
@@ -1836,7 +1804,7 @@ async function startServer(): Promise<void> {
         ...bridgeState.missionLog,
       ].slice(0, 80),
     };
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({
       ok: true,
@@ -1874,9 +1842,22 @@ async function startServer(): Promise<void> {
       activeChatChannel: nextChannel,
       chatEngineMode: nextEngineMode,
     };
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, state: bridgeState });
+  });
+
+  app.get('/api/chat/files/:id', (req, res) => {
+    if (!isAuthorizedOperatorAdminRequest(req)) return res.sendStatus(403);
+    const file = currentFiles().find(f => f.id === req.params.id);
+    if (!file) return res.sendStatus(404);
+    try {
+      const stream = chatFiles.read(file.id);
+      stream.on('error', () => { if (!res.headersSent) res.sendStatus(404); else res.destroy(); });
+      res.on('close', () => stream.destroy());
+      res.attachment(file.name).type('application/octet-stream').set('Cache-Control', 'no-store');
+      stream.pipe(res);
+    } catch { res.sendStatus(404); }
   });
 
   app.post('/api/chat/send', async (req, res) => {
@@ -1884,6 +1865,19 @@ async function startServer(): Promise<void> {
       res.status(403).json({ ok: false, authRequired: true });
       return;
     }
+    let upload: Awaited<ReturnType<typeof chatFiles.receive>> | undefined;
+    if (req.is('multipart/form-data')) {
+      try {
+        upload = await chatFiles.receive(req);
+        if (res.destroyed) { upload.discard(); return; }
+        res.once('close', upload.discard);
+        req.body = upload.body;
+      } catch {
+        res.status(400).json({ ok: false, error: 'Nie udało się przesłać plików. Sprawdź format, zawartość i miejsce na dysku.' });
+        return;
+      }
+    }
+    const files = upload?.files ?? [];
     if (!isOperatorChatPayload(req.body)) {
       res.status(400).json({ ok: false, error: 'Nieprawidłowy format wiadomości czatu.' });
       return;
@@ -1893,7 +1887,11 @@ async function startServer(): Promise<void> {
       res.status(403).json({ ok: false, blocked: true, revoked: true, error: reason, state: bridgeState });
       return;
     }
-    const text = String(req.body.text ?? '').trim();
+    if (req.body.attachments !== undefined) {
+      res.status(400).json({ ok: false, error: 'Użyj formularza do przesyłania plików.' });
+      return;
+    }
+    const text = req.body.text.trim() || (files.length ? 'Odczytaj załączniki' : '');
     if (!text || text.length > 4000) {
       res.status(400).json({ ok: false, error: 'Wpisz polecenie lub wiadomość (1–4000 znaków).' });
       return;
@@ -1920,6 +1918,10 @@ async function startServer(): Promise<void> {
 
     await runOperatorTask(req, res, async () => {
       const startedAt = Date.now();
+      if (files.length) {
+        try { chatFiles.save(files); }
+        catch { pruneFiles(); throw Error('Attachment storage failed'); }
+      }
       const anastazjaMode = isAnastazjaOsState(bridgeState.vmOs);
       const projectHost =
         bridgeState.subagent.projectHost ??
@@ -1934,14 +1936,20 @@ async function startServer(): Promise<void> {
       // Persist and broadcast the operator's message IMMEDIATELY before generating replies
       // so messages can never vanish during async A100 generation or concurrent WS frames.
       const appended = appendOperatorChatMessage(bridgeState, text, reqChannel);
+      const previous = bridgeState;
+      if (files.length) appended.userMessage.attachments = files.map(f => f.meta);
       bridgeState = appended.state;
-      schedulePersist();
+      if (!persistNow(res)) {
+        bridgeState = previous;
+        pruneFiles();
+        return;
+      }
       broadcastWs({ type: 'chat:sync', chatMessages: bridgeState.chatMessages, state: bridgeState });
 
       const revision = bridgeState.syncRevision;
       try {
         const result = await processBridgeChatTurn(bridgeState, text, {
-          apiKey: process.env.GEMINI_API_KEY,
+          documents: files.length ? files.map(f => ({ name: f.meta.name, text: f.text })) : undefined,
           channel: reqChannel,
           engineMode: reqEngineMode,
           chatMode: reqChatMode,
@@ -1971,7 +1979,7 @@ async function startServer(): Promise<void> {
         const rotated = actions.some((a) => a.action === 'rotate_security_keys')
           ? rotateActiveOperatorChannelKeys(req, res)
           : null;
-        schedulePersist();
+        if (!persistNow(res)) return;
         broadcastWs({ type: 'chat:sync', chatMessages: bridgeState.chatMessages, state: bridgeState });
         res.json({
           ok: true,
@@ -1983,7 +1991,7 @@ async function startServer(): Promise<void> {
         });
       } catch (err) {
         if (!canMutate(req, res, revision)) return;
-        schedulePersist();
+        if (!persistNow(res)) return;
         broadcastWs({ type: 'chat:sync', chatMessages: bridgeState.chatMessages, state: bridgeState });
         res.status(502).json({
           ok: false,
@@ -2008,7 +2016,7 @@ async function startServer(): Promise<void> {
       syncRevision: bridgeState.syncRevision + 1,
       chatMessages: freshMessages,
     };
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'chat:sync', chatMessages: bridgeState.chatMessages, state: bridgeState });
     res.json({ ok: true, state: bridgeState });
   });
@@ -2050,7 +2058,7 @@ async function startServer(): Promise<void> {
       );
     }
     bridgeState = nextState;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'chat:sync', chatMessages: bridgeState.chatMessages, state: bridgeState });
     res.json({ ok: true, pinned: nextPinned, state: bridgeState });
   });
@@ -2116,7 +2124,7 @@ async function startServer(): Promise<void> {
     }
 
     bridgeState = working;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary, state: bridgeState });
   });
@@ -2137,7 +2145,7 @@ async function startServer(): Promise<void> {
       );
     }
     bridgeState = nextState;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: resEarth.summary, reply: resEarth.replyText, state: bridgeState });
   });
@@ -2150,7 +2158,7 @@ async function startServer(): Promise<void> {
     const nowIso = new Date().toISOString();
     const ka = runEarthKeepAliveCycle(bridgeState, { nowIso, source: 'ui', appendLog: true });
     bridgeState = ka.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: ka.summary, reply: ka.replyText, state: bridgeState });
   });
@@ -2176,7 +2184,7 @@ async function startServer(): Promise<void> {
     };
     const cfg = configureEarthUplink(bridgeState, patch, { source: 'ui' });
     bridgeState = cfg.state;
-    schedulePersist();
+    if (!persistNow(res)) return;
     broadcastWs({ type: 'bridge:state', state: bridgeState });
     res.json({ ok: true, summary: cfg.summary, state: bridgeState });
   });
@@ -2217,12 +2225,24 @@ async function startServer(): Promise<void> {
   }) as express.ErrorRequestHandler);
 
   const httpServer = http.createServer({
-    maxHeaderSize: 16384, headersTimeout: 15_000, requestTimeout: 45_000,
+    maxHeaderSize: 16384, headersTimeout: 15_000, requestTimeout: 0,
   }, app);
+  // Keep the normal body deadline, but allow active multipart transfers to continue.
+  httpServer.prependListener('request', (req, res) => {
+    if (req.method === 'POST' && req.url === '/api/chat/send' &&
+        req.headers['content-type']?.startsWith('multipart/form-data')) {
+      req.setTimeout(45000, () => { if (!req.complete) req.destroy(); });
+      return;
+    }
+    const deadline = setTimeout(() => { if (!req.complete) req.destroy(); }, 45000).unref();
+    res.once('close', () => clearTimeout(deadline));
+  });
   const wss = new WebSocketServer({
     server: httpServer,
     path: '/ws/live-transmission',
     maxPayload: WS_MAX_PAYLOAD_BYTES,
+    maxFragments: 128,
+    maxBufferedChunks: 512,
     perMessageDeflate: false,
     handleProtocols: (protocols) => (protocols.has('shadow-session') ? 'shadow-session' : false),
     verifyClient: (info: { origin: string; req: http.IncomingMessage }) => {
@@ -2261,8 +2281,21 @@ async function startServer(): Promise<void> {
     },
   });
 
+  const awaitingPong = new WeakSet<WebSocket>();
+  setInterval(() => {
+    for (const ws of clients.keys()) {
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      if (awaitingPong.has(ws)) ws.terminate();
+      else {
+        awaitingPong.add(ws);
+        ws.ping();
+      }
+    }
+  }, 30_000).unref();
+
   let operatorSeq = 0;
   wss.on('connection', (ws, req) => {
+    ws.on('pong', () => awaitingPong.delete(ws));
     ws.on('error', () => ws.terminate());
     const protocols = String(req.headers['sec-websocket-protocol'] ?? '').split(',').map((p) => p.trim());
     const token = protocols.find((p) => p.startsWith('shadow-token.'))?.slice('shadow-token.'.length);
@@ -2331,12 +2364,12 @@ async function startServer(): Promise<void> {
           source: 'ui',
         });
         bridgeState = res.state;
-        schedulePersist();
+        if (!persistNow(ws)) return;
         broadcastWs({ type: 'bridge:state', state: bridgeState });
         if (!res.ok) sendWs(ws, { type: 'error', message: res.error });
       } else if (msg.type === 'bridge:disconnect') {
         bridgeState = disconnectMitekBridge(bridgeState, { source: 'ui' }).state;
-        schedulePersist();
+        if (!persistNow(ws)) return;
         broadcastWs({ type: 'bridge:state', state: bridgeState });
       } else if (msg.type === 'bridge:ping') {
         if (isLegacyEntitiesRevoked(bridgeState)) {
@@ -2348,14 +2381,14 @@ async function startServer(): Promise<void> {
         if (!gate.allowed) {
           const blocked = recordDoubleVpnBlockedAttempt(bridgeState, 'WS bridge:ping');
           bridgeState = blocked.state;
-          schedulePersist();
+          if (!persistNow(ws)) return;
           broadcastWs({ type: 'bridge:state', state: bridgeState });
           sendWs(ws, { type: 'error', message: blocked.reason });
           return;
         }
         const pingRes = runBridgeHandshakePing(bridgeState, { source: 'ui' });
         bridgeState = pingRes.state;
-        schedulePersist();
+        if (!persistNow(ws)) return;
         broadcastWs({ type: 'bridge:state', state: bridgeState });
         if (!pingRes.ok) sendWs(ws, { type: 'error', message: pingRes.error });
       }
@@ -2387,7 +2420,7 @@ async function startServer(): Promise<void> {
         );
       }
       bridgeState = nextState;
-      schedulePersist();
+      if (!persistNow()) return;
       broadcastWs({ type: 'bridge:state', state: bridgeState });
     }
   }, 30_000).unref();

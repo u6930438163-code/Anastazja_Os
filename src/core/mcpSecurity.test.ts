@@ -6,14 +6,14 @@ import path from 'node:path';
 import os from 'node:os';
 import { connectedBridgeFixture } from './testFixtures.ts';
 
-function invoke(dir: string, name: string, args = {}, prefix = '') {
+function invoke(dir: string, name: string, args = {}, prefix = '', allowExecute = true) {
   const input = prefix + [
     { jsonrpc: '2.0', id: 1, method: 'initialize' },
     { jsonrpc: '2.0', method: 'notifications/initialized' },
     { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name, arguments: args } },
   ].map(item => JSON.stringify(item)).join('\n') + '\n';
   const lines = execFileSync(process.execPath, ['scripts/mcp-stdio.mjs'], {
-    env: { PATH: process.env.PATH, HOME: dir, SHADOW_RUNTIME_STATE_DIR: dir },
+    env: { SHADOW_MCP_ALLOW_EXECUTE: allowExecute ? '1' : undefined, PATH: process.env.PATH, HOME: dir, SHADOW_RUNTIME_STATE_DIR: dir },
     encoding: 'utf8', input, timeout: 12_000,
   }).trim().split('\n').map(line => JSON.parse(line));
   if (prefix) assert.equal(lines.shift()?.error.message, 'Request too large');
@@ -98,3 +98,12 @@ test('MCP blocks legacy Linux_shadow_si_vm and Mitek_1 tools after Anastazja_Os 
   assert.equal(JSON.parse(anastazjaStatus.result.content[0].text).subagentId, 'anastazja-os-subagent');
 });
 
+
+test('default MCP policy denies execution including legacy aliases', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shadow-mcp-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const name of ['anastazja_os_execute', 'mitek1_subagent_execute', 'linux_shadow_si_vm_execute']) {
+    assert.equal(invoke(dir, name, { command: 'Status' }, '', false).error.message, 'Unknown tool');
+  }
+  assert.deepEqual(fs.readdirSync(dir), []);
+});

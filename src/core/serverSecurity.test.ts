@@ -308,3 +308,14 @@ test('runtime security tracker enforces strict auth rate limiter (12 attempts pe
 });
 
 
+
+test('platform metadata never grants remote access or widens proxy origin', () => {
+  const metadata = { APP_URL: 'https://other.example', K_SERVICE: 'app', NG_ALLOWED_HOSTS: 'other.example', CSP_HEADER_VALUE: 'default-src *' };
+  const local = createIngressPolicy(3000, false, metadata);
+  assert.equal(local.bind, '127.0.0.1');
+  assert.equal(local.preview, false);
+  const policy = createIngressPolicy(3000, false, { ...previewEnv, ...metadata });
+  assert.equal(policy.allows({ socket: { remoteAddress: proxy }, headers: {
+    host: new URL(origin).host, 'x-forwarded-proto': 'https', origin: metadata.APP_URL,
+  } }), false);
+});

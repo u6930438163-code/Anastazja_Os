@@ -327,7 +327,7 @@ test('Anastazja_Os AI subagent connects directly for AI Studio command processin
     workspaceRoot: process.cwd(),
   });
   assert.equal(okRead.ok, true);
-  assert.match(okRead.reply, /Anastazja_OS/);
+  assert.match(okRead.reply, /"name": "Anastazja_Os"/);
 
   const blockedTraversal = readSafeProjectFilePreview(process.cwd(), '../../etc/passwd');
   assert.equal(blockedTraversal.ok, false);

@@ -45,7 +45,7 @@ import { DisplayCompositorCard } from './DisplayCompositorCard';
 
 type OsSectionTab = 'sphere' | 'resources' | 'terminal' | 'processes' | 'vfs' | 'security';
 
-interface ShadowVmOsPanelProps {
+interface AnastazjaOsPanelProps {
   vmOs: ShadowVmOsState;
   subagent: MitekSubagentState;
   projectSnapshot: AiStudioProjectSnapshot | null;
@@ -135,7 +135,7 @@ const GPU_MODE_LABELS: Record<Exclude<ShadowVmGpuMode, 'disabled'>, string> = {
   shared_vgpu: 'Shared vGPU (współdzielona pula Binarnej Hiperprzestrzeni)',
 };
 
-export const ShadowVmOsPanel: React.FC<ShadowVmOsPanelProps> = ({
+export const AnastazjaOsPanel: React.FC<AnastazjaOsPanelProps> = ({
   vmOs,
   subagent,
   projectSnapshot,

@@ -742,9 +742,7 @@ export function applyHardenedSecurityHeaders(
     ? "script-src 'self'"
     : "script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:";
   const frameAncestors = allowFrame
-    ? (process.env.CSP_HEADER_VALUE?.trim()
-        ? process.env.CSP_HEADER_VALUE.trim().replace(/;$/, '')
-        : "frame-ancestors 'self' https://aistudio.google.com https://makersuite.google.com https://*.google.com")
+    ? "frame-ancestors 'self' https://aistudio.google.com https://makersuite.google.com"
     : "frame-ancestors 'none'";
   res.setHeader(
     'Content-Security-Policy',

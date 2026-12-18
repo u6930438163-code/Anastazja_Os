@@ -7,12 +7,11 @@ import path from 'node:path';
 import { createInitialMitekBridgeState } from '../src/core/mitekBridgeEngine.ts';
 import { executeMitek1SubagentCommand, syncSubagentState } from '../src/core/mitekSubagent.ts';
 import { collectAiStudioProjectSnapshot } from '../src/core/projectWorkspaceInspector.ts';
-import { atomicPrivateWriteFile, ensurePrivateDirectory, readPrivateFile } from '../src/core/privateRuntimeStore.ts';
+import { atomicPrivateWriteFile, ensurePrivateDirectory, loadSnapshot, saveSnapshot } from '../src/core/privateRuntimeStore.ts';
 import { isAnastazjaOsState } from '../src/core/mitekShadowOsEngine.ts';
 import type { AiStudioProjectSnapshot, MitekBridgeState } from '../src/types/mitekBridge.ts';
 
 const MAX_STDIN_BYTES = 64 * 1024;
-const MAX_STATE_BYTES = 4 * 1024 * 1024;
 const WORKSPACE_ROOT = path.resolve(process.cwd());
 const RUNTIME_MIRROR_ROOT = path.resolve(
   process.env.SHADOW_RUNTIME_STATE_DIR?.trim() ||
@@ -29,34 +28,25 @@ const ANASTAZJA_AISTUDIO_MANIFEST_FILE = path.join(ANASTAZJA_SUBAGENT_DIR, 'suba
 
 function loadBridgeState(): MitekBridgeState {
   const fallback = createInitialMitekBridgeState();
-  try {
-    const stat = fs.statSync(STATE_FILE);
-    if (stat.isFile() && stat.size > 0 && stat.size <= MAX_STATE_BYTES) {
-      const parsed = JSON.parse(readPrivateFile(STATE_FILE, MAX_STATE_BYTES)) as Partial<MitekBridgeState>;
-      if (parsed && typeof parsed === 'object' && parsed.bridge && parsed.doubleVpn) {
-        return syncSubagentState({
-          ...fallback,
-          ...parsed,
-          bridge: { ...fallback.bridge, ...parsed.bridge },
-          doubleVpn: { ...fallback.doubleVpn, ...parsed.doubleVpn },
-          localLockdown: parsed.localLockdown ?? fallback.localLockdown,
-          subagent: parsed.subagent ? { ...fallback.subagent, ...parsed.subagent } : fallback.subagent,
-          solarDefense: parsed.solarDefense ?? fallback.solarDefense,
-          chatMessages: Array.isArray(parsed.chatMessages) ? parsed.chatMessages.slice(-90) : fallback.chatMessages,
-          missionLog: Array.isArray(parsed.missionLog) ? parsed.missionLog.slice(0, 80) : fallback.missionLog,
-        });
-      }
-    }
-  } catch {
-    // use clean initial state
-  }
-  return fallback;
+  const parsed = loadSnapshot(STATE_FILE) as Partial<MitekBridgeState> | null;
+  if (!parsed) return fallback;
+  return syncSubagentState({
+    ...fallback,
+    ...parsed,
+    bridge: { ...fallback.bridge, ...parsed.bridge },
+    doubleVpn: { ...fallback.doubleVpn, ...parsed.doubleVpn },
+    localLockdown: parsed.localLockdown ?? fallback.localLockdown,
+    subagent: parsed.subagent ? { ...fallback.subagent, ...parsed.subagent } : fallback.subagent,
+    solarDefense: parsed.solarDefense ?? fallback.solarDefense,
+    chatMessages: Array.isArray(parsed.chatMessages) ? parsed.chatMessages.slice(-90) : fallback.chatMessages,
+    missionLog: Array.isArray(parsed.missionLog) ? parsed.missionLog.slice(0, 80) : fallback.missionLog,
+  });
 }
 
 function persistBridgeState(state: MitekBridgeState, projectSnapshot: AiStudioProjectSnapshot): void {
+  ensurePrivateDirectory(DATA_DIR);
+  saveSnapshot(STATE_FILE, state);
   try {
-    ensurePrivateDirectory(DATA_DIR);
-    atomicPrivateWriteFile(STATE_FILE, JSON.stringify(state));
     const anastazjaMode = isAnastazjaOsState(state.vmOs);
     const activeAgent = anastazjaMode ? 'Anastazja_Os' : 'Linux_shadow_si_vm';
     const projectHost =

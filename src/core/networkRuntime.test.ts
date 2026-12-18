@@ -77,3 +77,17 @@ test('only a current, complete, same-namespace host proof permits traffic and pa
   assert.equal(readVerifiedVpnProof(), null);
   await assert.rejects(() => fetch('https://api.github.com'), /DOUBLE_VPN_REQUIRED/);
 });
+
+test('simulated direct mode cannot override host network isolation', async () => {
+  const { setVpnDisabled, requireDoubleVpn } = await import('../../scripts/network-runtime.mjs');
+  setNetworkPaused(true);
+  setVpnDisabled(true);
+  try {
+    assert.equal(isDoubleVpnVerified(), false);
+    assert.throws(requireDoubleVpn, /DOUBLE_VPN_REQUIRED/);
+    setNetworkPaused(false);
+    if (!readVerifiedVpnProof()) assert.throws(requireDoubleVpn, /DOUBLE_VPN_REQUIRED/);
+  } finally {
+    setVpnDisabled(false);
+  }
+});

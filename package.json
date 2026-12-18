@@ -1,5 +1,5 @@
 {
-  "name": "shadow-si-v2",
+  "name": "anastazja_os",
   "private": true,
   "version": "1.0.0",
   "type": "module",
@@ -18,20 +18,25 @@
     "@tailwindcss/vite": "^4.3.5",
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^6.3.1",
+    "busboy": "^1.6.0",
     "express": "^4.22.3",
     "lucide-react": "^0.546.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
+    "saxes": "^6.0.0",
     "vite": "^8.4.4",
-    "ws": "^8.23.2"
+    "ws": "^8.23.2",
+    "yauzl": "^3.4.0"
   },
   "devDependencies": {
+    "@types/busboy": "^1.5.5",
     "@types/express": "^4.17.25",
     "@types/node": "^24.19.5",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
+    "@types/yauzl": "^3.4.0",
     "tailwindcss": "^4.3.5",
     "tsx": "^4.23.16",
     "typescript": "^7.0.2"

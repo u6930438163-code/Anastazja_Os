@@ -11,6 +11,7 @@ import {
   ENGINE_LABEL_A100,
   isExplicitOperationalCommand,
   runA100ChannelTurn,
+  readA100Documents,
   type A100EngineReply,
 } from './a100Engine.ts';
 import { executeDeterministicChatBridgeCommand } from './mitekBridgeEngine.ts';
@@ -95,6 +96,7 @@ export async function processBridgeChatTurn(
   state: MitekBridgeState,
   userText: string,
   options: {
+    documents?: { name: string; text: string }[];
     apiKey?: string;
     channel?: ChatChannelId;
     engineMode?: ChatEngineMode;
@@ -155,7 +157,7 @@ export async function processBridgeChatTurn(
     (Boolean(workingState.doubleVpn?.tunnelActive) ||
       Boolean(workingState.doubleVpn?.vpnDisabled) ||
       workingState.doubleVpn?.enforceDoubleVpnOnly === false);
-  const canUseNeuralCore = Boolean(apiKey) && networkPermitted;
+  const canUseNeuralCore = !options.documents && Boolean(apiKey) && networkPermitted;
 
   let generatedReplies: A100EngineReply[];
 
@@ -177,7 +179,9 @@ export async function processBridgeChatTurn(
     !canUseNeuralCore ||
     Boolean(deterministicPreview && deterministicPreview.matched && !deterministicPreview.partialMatch);
 
-  if (shouldUseDeterministicFastPath) {
+  if (options.documents) {
+    generatedReplies = [readA100Documents(cleanText, options.documents)];
+  } else if (shouldUseDeterministicFastPath) {
     const builtIn = runA100ChannelTurn(
       stateWithoutCurrentUserMsg,
       cleanText,
@@ -278,7 +282,7 @@ export async function processBridgeChatTurn(
   const sphericalSnapshot = anastazjaActive
     ? buildChatSphericalSnapshot(workingState.vmOs?.sphericalAi)
     : undefined;
-  const suggestedActions = anastazjaActive
+  const suggestedActions = !options.documents && anastazjaActive
     ? buildSuggestedActionsForTurn(cleanText, workingState.vmOs?.sphericalAi)
     : undefined;
   const replyMessages: BridgeChatMessage[] = generatedReplies.map((rep, idx) => ({
@@ -292,6 +296,7 @@ export async function processBridgeChatTurn(
     ...(anastazjaActive ? { accountUsed: 'anastazja_ai' } : {}),
     ...(sphericalSnapshot ? { sphericalSnapshot } : {}),
     ...(suggestedActions && suggestedActions.length > 0 ? { suggestedActions } : {}),
+    ...(options.documents ? { documentExcerpt: true } : {}),
     content: rep.content,
     ts: replyTs,
     latencyMs: Math.max(1, Date.now() - startedAt),

@@ -59,3 +59,44 @@ export function atomicPrivateWriteFile(filename: string, content: string): void 
     try { fs.unlinkSync(temp); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e; }
   }
 }
+
+export const MAX_STATE_BYTES = 2 * 1024 * 1024;
+
+export function parseSnapshot(raw: string) {
+  if (typeof raw !== 'string' || Buffer.byteLength(raw) > MAX_STATE_BYTES) {
+    throw new Error('Invalid or oversized bridge state');
+  }
+  let value;
+  try { value = JSON.parse(raw); }
+  catch { throw new Error('Invalid bridge state JSON'); }
+  for (const section of [value?.bridge, value?.doubleVpn]) {
+    if (!section || typeof section !== 'object' || Array.isArray(section)) {
+      throw new Error('Invalid bridge state structure');
+    }
+  }
+  return value;
+}
+
+export function loadSnapshot(filename: string) {
+  if (!fs.lstatSync(filename, { throwIfNoEntry: false })) return null;
+  return parseSnapshot(readPrivateFile(filename, MAX_STATE_BYTES));
+}
+
+export function saveSnapshot(filename: string, value: unknown): void {
+  const raw = JSON.stringify(value);
+  parseSnapshot(raw);
+  atomicPrivateWriteFile(filename, raw);
+}
+
+export function parseAdminRecord(raw: string) {
+  if (typeof raw !== 'string' || Buffer.byteLength(raw) > 4096) throw Error('Invalid admin record');
+  let record;
+  try { record = JSON.parse(raw); }
+  catch { throw Error('Invalid admin record JSON'); }
+  if (![1, 2].includes(record?.version) ||
+      typeof record.salt !== 'string' || !/^[0-9a-f]{32}$/i.test(record.salt) ||
+      typeof record.hash !== 'string' || !/^[0-9a-f]{128}$/i.test(record.hash)) {
+    throw Error('Invalid admin record');
+  }
+  return record;
+}

@@ -2063,3 +2063,19 @@ export function buildDefaultChannelWelcomeMessages(nowIso: string): BridgeChatMe
     },
   ];
 }
+
+// Attachment contents are evidence only. Never route them to the command interpreter.
+export function readA100Documents(question: string, documents: { name: string; text: string }[]): A100EngineReply {
+  const terms = [...new Set(foldPolish(question).match(/[a-z0-9]{3,}/g) ?? [])].slice(0, 16);
+  const content = documents.map(({ name, text }) => {
+    const lines = text.replace(/\s+/g, ' ').trim().match(/[^.!?]{1,360}[.!?]?/g) ?? [];
+    const ranked = lines.map((line, index) => {
+      const normalized = foldPolish(line);
+      return { line, index, score: terms.filter(t => normalized.includes(t)).length };
+    }).sort((a, b) => b.score - a.score);
+    const excerpt = ranked.slice(0, 3).sort((a,b) => a.index - b.index).map(x => x.line.trim()).join(' ');
+    const label = ranked[0]?.score ? 'Pasujące fragmenty' : 'Początek dokumentu';
+    return name + '\n' + (excerpt ? label + ' — ' + excerpt : 'Nie odczytano tekstu. Plik jest dostępny do pobrania.');
+  }).join('\n\n');
+  return { senderName: 'Anastazja_Os', participantId: 'linux_shadow_si_vm', engineName: ENGINE_LABEL_A100, content };
+}

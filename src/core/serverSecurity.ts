@@ -27,36 +27,6 @@ function previewOrigin(raw: string): URL {
   return url;
 }
 
-function extractStudioOrigins(env: NodeJS.ProcessEnv): Set<string> {
-  const origins = new Set<string>();
-  const addHost = (rawHost: string) => {
-    const h = rawHost.trim().toLowerCase().split(':')[0];
-    if (!h) return;
-    origins.add(`https://${h}`);
-    if (h.startsWith('ais-dev-')) origins.add(`https://${h.replace(/^ais-dev-/, 'ais-pre-')}`);
-    if (h.startsWith('ais-pre-')) origins.add(`https://${h.replace(/^ais-pre-/, 'ais-dev-')}`);
-  };
-
-  if (env.APP_URL?.trim()) {
-    try {
-      const u = new URL(env.APP_URL.trim());
-      addHost(u.host);
-    } catch {}
-  }
-  if (env.NG_ALLOWED_HOSTS?.trim()) {
-    for (const item of env.NG_ALLOWED_HOSTS.split(',')) {
-      addHost(item);
-    }
-  }
-  return origins;
-}
-
-function isRecognizedStudioHost(host: string, studioOrigins: Set<string>): boolean {
-  const h = host.toLowerCase().split(':')[0];
-  if (studioOrigins.has(`https://${h}`)) return true;
-  return /^ais-(?:dev|pre)-[a-z0-9]+-\d+\.[a-z0-9-]+\.run\.app$/.test(h);
-}
-
 // Pin the ingress mode once. A missing or expired VPN proof can never select a weaker mode.
 export function createIngressPolicy(port: number, isolated: boolean, env: NodeJS.ProcessEnv) {
   const vpn = isolated || Boolean(env.SHADOW_VPN_EXIT_IP?.trim()) || env.SHADOW_REQUIRE_DOUBLE_VPN === '1';
@@ -79,10 +49,7 @@ export function createIngressPolicy(port: number, isolated: boolean, env: NodeJS
   const matchesVpnExit = createVpnIngress(env.SHADOW_VPN_EXIT_IP, strongToken);
   const localProxy = proxy === '127.0.0.1' || proxy === '::1';
   const address = vpn ? normalizeIp(env.SHADOW_VPN_EXIT_IP?.trim()) : proxy;
-  const studioOrigins = extractStudioOrigins(env);
-  const isStudioEnv = studioOrigins.size > 0 || Boolean(env.K_SERVICE || env.CSP_HEADER_VALUE);
-  const isPreview = Boolean(expected) || isStudioEnv;
-  const bind = !remote ? (isStudioEnv ? '0.0.0.0' : '127.0.0.1') : localProxy ? proxy! : address?.includes(':') ? '::' : '0.0.0.0';
+  const bind = !remote ? '127.0.0.1' : localProxy ? proxy! : address?.includes(':') ? '::' : '0.0.0.0';
 
   function originFor(req: Peer): string | null {
     const host = req.headers.host?.toLowerCase();
@@ -100,55 +67,19 @@ export function createIngressPolicy(port: number, isolated: boolean, env: NodeJS
       if (forwarded !== undefined && forwarded !== expected.host) return null;
       if (host !== expected.host && !(localAuthority(host, port) && forwarded === expected.host)) return null;
       return expected.origin;
-    } else if (isStudioEnv) {
-      const forwarded = typeof req.headers['x-forwarded-host'] === 'string'
-        ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
-        : undefined;
-      const effectiveHost = forwarded || (isRecognizedStudioHost(host, studioOrigins) ? host : undefined);
-      const isHttps = req.headers['x-forwarded-proto'] === 'https';
-      if (effectiveHost && isRecognizedStudioHost(effectiveHost, studioOrigins)) {
-        if (isHttps || localAuthority(host, port)) {
-          return `https://${effectiveHost}`;
-        }
-      }
-      if (isDirectLoopbackRequest(req, port)) {
-        return new URL('http://' + host).origin;
-      }
-      return null;
     } else if (!isDirectLoopbackRequest(req, port)) {
       return null;
     }
     return new URL('http://' + host).origin;
   }
 
-  function isAllowedOrigin(origin: string, expectedOrigin: string): boolean {
-    if (origin === expectedOrigin) return true;
-    if (isStudioEnv) {
-      try {
-        const u = new URL(origin);
-        const h = u.hostname.toLowerCase();
-        if (
-          h === 'aistudio.google.com' ||
-          h === 'makersuite.google.com' ||
-          h.endsWith('.corp.google.com') ||
-          h.endsWith('.google.com') ||
-          studioOrigins.has(u.origin.toLowerCase()) ||
-          isRecognizedStudioHost(h, studioOrigins)
-        ) {
-          return true;
-        }
-      } catch {}
-    }
-    return false;
-  }
-
   return {
-    bind, vpn, remote, preview: isPreview, studioPreview: isStudioEnv,
+    bind, vpn, remote, preview: Boolean(expected),
     allows(req: Peer, requireOrigin = false): boolean {
       const expectedOrigin = originFor(req);
       const origin = req.headers.origin;
       return expectedOrigin !== null &&
-        (origin === undefined ? !requireOrigin : isAllowedOrigin(origin, expectedOrigin));
+        (origin === undefined ? !requireOrigin : origin === expectedOrigin);
     },
   };
 }

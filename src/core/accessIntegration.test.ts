@@ -73,7 +73,11 @@ test('local HTTP and WebSocket enforce ingress, authentication and revocation wi
   const secret = passcode();
   const body = JSON.stringify({ passcode: secret });
   const claim = 'security/shield/claim';
-  assert.equal((await request('health', { 'X-Forwarded-Host': 'localhost' })).status, 403);
+  const rejected = await request('health', { 'X-Forwarded-Host': 'localhost' });
+  assert.equal(rejected.status, 403);
+  assert.equal(rejected.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(rejected.headers.get('referrer-policy'), 'no-referrer');
+  assert.equal(rejected.headers.has('x-powered-by'), false);
   assert.deepEqual(await (await request('health')).json(), { ok: true });
   assert.equal((await request(claim, external, body)).status, 403);
   assert.equal((await request(claim, { 'Sec-Fetch-Site': 'cross-site' }, body)).status, 403);
@@ -88,6 +92,14 @@ test('local HTTP and WebSocket enforce ingress, authentication and revocation wi
   const { token } = await login.json();
   assert.ok(token);
   const session = { 'X-Shadow-Session': token };
+  const host = (command: string) => request('os/command', session, JSON.stringify({ command }));
+  const report = path.join(path.dirname(auth), 'host-report.json');
+  assert.equal((await host('/host report extra')).status, 400);
+  assert.equal((await host('/host status')).status, 200);
+  assert.equal(fs.existsSync(report), false);
+  assert.equal((await host('/host report')).status, 200);
+  assert.equal(JSON.parse(fs.readFileSync(report, 'utf8')).platform, os.platform());
+  assert.equal(fs.statSync(report).mode & 0o077, 0);
   const cookies = { Cookie: cookie.split(';')[0] };
   assert.equal((await request('security/shield/restore', cookies)).status, 403);
   const restored = await request('security/shield/restore', { ...cookies, 'X-Shadow-Restore': '1' });
@@ -103,6 +115,8 @@ test('local HTTP and WebSocket enforce ingress, authentication and revocation wi
   assert.equal((await request('security/airgap', session, '{}')).status, 400);
   const air = await request('security/airgap', session, '{"active":true}');
   assert.equal((await air.json()).state.localLockdown.active, true);
+  const saved = fs.readFileSync(path.join(path.dirname(auth), 'mitek-bridge-state.json'), 'utf8');
+  assert.equal(JSON.parse(saved).localLockdown.active, true);
   const chat = await request('chat/send', session, JSON.stringify({ text: 'Ile to 2 + 2?' }));
   assert.equal(chat.status, 200);
   assert.equal((await chat.json()).state.doubleVpn.tunnelActive, false);
@@ -159,4 +173,35 @@ test('operator login has its own five-minute rate limit', async t => {
   assert.equal(limited.status, 429);
   assert.ok(Number(limited.headers.get('retry-after')) > 0);
   assert.equal((await request('security/shield/auth-mode')).status, 200);
+});
+
+test('chat files are private, locally read and removed on clear', async t => {
+  const { request, origin, auth } = await start(t);
+  const login = await request('security/shield/claim', { Origin: origin }, JSON.stringify({ passcode: passcode() }));
+  const session = { 'X-Shadow-Session': (await login.json()).token };
+  const send = (...names: string[]) => {
+    const form = new FormData();
+    form.append('message', JSON.stringify({ text: '' }));
+    names.forEach((name, i) => form.append('files', new Blob([i === 1 ? 'x'.repeat(7 * 1024 * 1024) : 'Raport testowy 2026']), name));
+    return fetch(origin + '/api/chat/send', { method: 'POST', headers: { ...session, 'User-Agent': 'local-test' }, body: form });
+  };
+  assert.equal((await send('fake.jpg')).status, 400);
+  assert.equal((await send('../bad.txt')).status, 400);
+  const response = await send('Załącznik.txt', 'large.txt', 'a.csv', 'b.md', 'c.txt');
+  assert.equal(response.status, 200);
+  const payload = await response.json();
+  assert.match(payload.replyMessage.content, /Raport testowy 2026/);
+  assert.equal(payload.userMessage.attachments.length, 5);
+  assert.equal(payload.userMessage.attachments[0].name, 'Załącznik.txt');
+  assert.equal(payload.userMessage.attachments[1].size, 7 * 1024 * 1024);
+  assert.ok(JSON.stringify(payload.state).length < 1024 * 1024);
+  const id = payload.userMessage.attachments[0].id;
+  const route = 'chat/files/' + id;
+  assert.equal((await request(route)).status, 403);
+  const result = await request(route, session);
+  assert.equal(result.status, 200);
+  assert.equal(await result.text(), 'Raport testowy 2026');
+  assert.equal((await request('chat/clear', session, '{}')).status, 200);
+  assert.equal((await request(route, session)).status, 404);
+  assert.equal(fs.existsSync(path.resolve(auth, '../../chat-files', id)), false);
 });
